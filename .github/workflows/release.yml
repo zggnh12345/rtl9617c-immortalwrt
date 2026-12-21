@@ -92,7 +92,7 @@ jobs:
       - name: Add Clashoo feed
         run: |
           if ! grep -q 'openwrt-clashoo' feeds.conf.default; then
-            echo 'src-git clashoo https://github.com/kenzok8/openwrt-clashoo.git' >> feeds.conf.default
+            echo 'src-git clashoo https://github.com/kenzok8/openwrt-clashoo.git^e2ac865cd687357d64c323ed788e1ffa129b015f' >> feeds.conf.default
           fi
           tail -n 2 feeds.conf.default
 
@@ -127,6 +127,13 @@ jobs:
         run: |
           git -C feeds/packages apply "$GITHUB_WORKSPACE/patches/ddns-scripts/0001-dynamic_dns_updater-sync-ipfile.patch"
           grep -n 'sync registered IP' feeds/packages/net/ddns-scripts/files/usr/lib/ddns/dynamic_dns_updater.sh
+
+      # Clashoo 只保留运行时 + LuCI，不编译、不安装 mihomo 内核；内核用 feeds 的 sing-box
+      - name: Patch clashoo (sing-box-only kernel, drop mihomo)
+        run: |
+          git -C feeds/clashoo apply "$GITHUB_WORKSPACE/patches/clashoo/0001-sing-box-only-kernel.patch"
+          grep -q 'sing-box-only kernel' feeds/clashoo/clashoo/Makefile
+          grep -n 'define Build/Compile\|define Build/Configure' feeds/clashoo/clashoo/Makefile
 
       # 默认 LAN 地址：改 config_generate 里首启生成 /etc/config/network 的默认值
       - name: Set default LAN IP
@@ -191,6 +198,8 @@ jobs:
             CONFIG_PACKAGE_clashoo=y \
             CONFIG_PACKAGE_luci-app-clashoo=y \
             CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn=y \
+            CONFIG_PACKAGE_sing-box=y \
+            CONFIG_PACKAGE_kmod-netlink-diag=y \
             CONFIG_PACKAGE_yq=y \
             CONFIG_PACKAGE_unzip=y \
             CONFIG_PACKAGE_ca-bundle=y \
@@ -239,7 +248,9 @@ jobs:
             CONFIG_PACKAGE_luci-app-adguardhome \
             CONFIG_PACKAGE_luci-app-adguardhome-lite \
             CONFIG_PACKAGE_ddns-go \
-            CONFIG_PACKAGE_luci-app-ddns-go
+            CONFIG_PACKAGE_luci-app-ddns-go \
+            CONFIG_PACKAGE_sing-box-tiny \
+            CONFIG_SING_BOX_BUILD_NAIVE_OUTBOUND
           do
             if grep -qx "$sym=y" .config; then
               echo "::error::conflicting package enabled: $sym"
@@ -267,7 +278,7 @@ jobs:
           manifest=$(ls -1 bin/targets/rtl9617c/generic/*.manifest | head -n 1)
           echo "Manifest: $manifest"
           for pkg in smartdns luci-app-smartdns luci-i18n-smartdns-zh-cn \
-                     clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn yq \
+                     clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn sing-box yq \
                      luci-app-ddns ddns-scripts ddns-scripts-services \
                      ddns-scripts-cloudflare luci-i18n-ddns-zh-cn \
                      luci-app-upnp luci-proto-wireguard wireguard-tools \
@@ -281,13 +292,27 @@ jobs:
           done
           for pkg in luci-app-openclash smartdns-ui luci-app-smartdns_INCLUDE_WebUI \
                      adguardhome luci-app-adguardhome luci-app-adguardhome-lite \
-                     ddns-go luci-app-ddns-go; do
+                     ddns-go luci-app-ddns-go sing-box-tiny; do
             if grep -q "^$pkg " "$manifest"; then
               echo "::error::removed package still in firmware manifest: $pkg"
               exit 1
             fi
           done
-          echo "Firmware manifest verified"
+          # 内核核对：sing-box 包内含 /usr/bin/sing-box；clashoo 包内不得再带 mihomo/clash-meta
+          ipk_list() {
+            local m
+            m=$(ar t "$1" | grep '^data\.tar' | head -n 1)
+            [ -n "$m" ] && ar p "$1" "$m" | tar -t
+          }
+          sb_ipk=$(find bin -name 'sing-box_*.ipk' | head -n 1)
+          ck_ipk=$(find bin -name 'clashoo_*.ipk' | head -n 1)
+          [ -n "$sb_ipk" ] && [ -n "$ck_ipk" ]
+          ipk_list "$sb_ipk" | grep -q 'usr/bin/sing-box$'
+          if ipk_list "$ck_ipk" | grep -Eq '(^|/)(mihomo|mihomo-stable|mihomo-alpha|clash-meta)$'; then
+            echo "::error::mihomo/clash kernel still packaged in $ck_ipk"
+            exit 1
+          fi
+          echo "Firmware manifest verified (sing-box kernel only, no mihomo)"
 
       - name: Pack youhua_pt1500_h01_2p5g
         run: |
