@@ -304,51 +304,29 @@ jobs:
               exit 1
             fi
           done
-          # 内核核对（runner 没有 ar，用 python 解析 ipk = ar 包着 data.tar.*）：
-          # sing-box 包内必须含 usr/bin/sing-box；clashoo 包内不得再带 mihomo/clash-meta
-          # 或任何 usr/bin、usr/libexec 下的二进制/链接（它现在只是运行时脚本 + LuCI）
-          sb_ipk=$(find bin -name 'sing-box_*.ipk' | head -n 1)
-          ck_ipk=$(find bin -name 'clashoo_*.ipk' | head -n 1)
-          [ -n "$sb_ipk" ] && [ -n "$ck_ipk" ]
-          python3 - "$sb_ipk" "$ck_ipk" <<'PYEOF'
-          import io, sys, tarfile
-
-          def ipk_files(path):
-              raw = open(path, "rb").read()
-              if raw[:8] != b"!<arch>\n":
-                  sys.exit("not an ar/ipk archive: %s" % path)
-              off, files = 8, None
-              while off + 60 <= len(raw):
-                  hdr = raw[off:off + 60]
-                  off += 60
-                  name = hdr[:16].decode().strip().rstrip("/")
-                  size = int(hdr[48:58].decode().strip())
-                  body = raw[off:off + size]
-                  off += size + (size & 1)
-                  if name.startswith("data.tar"):
-                      with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tf:
-                          files = [m for m in tf.getmembers() if not m.isdir()]
-              if files is None:
-                  sys.exit("no data.tar.* member in %s" % path)
-              return files
-
-          def rel(m):
-              return m.name[2:] if m.name.startswith("./") else m.name
-
-          sb = [rel(m) for m in ipk_files(sys.argv[1])]
-          ck_members = ipk_files(sys.argv[2])
-          ck = [rel(m) for m in ck_members]
-          if "usr/bin/sing-box" not in sb:
-              sys.exit("usr/bin/sing-box missing from sing-box ipk: %s" % sb)
-          kernels = {"mihomo", "mihomo-stable", "mihomo-alpha", "clash-meta"}
-          bad = [n for n in ck if n.rsplit("/", 1)[-1] in kernels]
-          execs = [n for n in ck if n.startswith(("usr/bin/", "usr/libexec/"))]
-          if bad or execs:
-              sys.exit("unexpected kernel/exec files in clashoo ipk: %s" % sorted(set(bad + execs)))
-          print("sing-box ipk: usr/bin/sing-box present")
-          print("clashoo ipk: %d runtime files, no mihomo/clash kernel binary" % len(ck))
-          PYEOF
-          echo "Firmware manifest verified (sing-box kernel only, no mihomo)"
+          # 内核核对：25.12 起打包格式是 .apk（无 ipk/ar 可查），直接查设备 rootfs：
+          # sing-box 二进制必须在；mihomo/clash 内核不得存在；Clashoo 运行时与默认内核脚本在位
+          binpath=$(find build_dir -maxdepth 8 -path '*/usr/bin/sing-box' -type f | head -n 1)
+          if [ -z "$binpath" ]; then
+            echo "::error::/usr/bin/sing-box not found in any built rootfs under build_dir"
+            find build_dir -maxdepth 3 -type d \( -name 'root-*' -o -name 'target-dir-*' \) | head -20
+            exit 1
+          fi
+          rootfs=${binpath%/usr/bin/sing-box}
+          echo "rootfs: $rootfs"
+          [ -x "$binpath" ] || { echo "::error::$binpath is not executable"; exit 1; }
+          bad=$(find "$rootfs" \( -name 'mihomo' -o -name 'mihomo-stable' -o -name 'mihomo-alpha' -o -name 'clash-meta' \) -print)
+          if [ -n "$bad" ]; then
+            echo "::error::mihomo/clash kernel present in firmware rootfs: $bad"
+            exit 1
+          fi
+          for f in etc/uci-defaults/99-clashoo-singbox etc/config/clashoo usr/share/clashoo/update/core_download.sh; do
+            if [ ! -f "$rootfs/$f" ]; then
+              echo "::error::missing in firmware rootfs: /$f"
+              exit 1
+            fi
+          done
+          echo "Rootfs verified: sing-box kernel present, no mihomo/clash binary, Clashoo runtime + sing-box defaults in place"
 
       - name: Pack youhua_pt1500_h01_2p5g
         run: |
