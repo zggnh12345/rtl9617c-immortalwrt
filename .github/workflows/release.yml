@@ -1,26 +1,10 @@
-name: Release ImmortalWrt RTL9617C (Clashoo + SmartDNS)
+name: Release ImmortalWrt RTL9617C (PT1500-H01)
 
 on:
   workflow_dispatch:
     inputs:
-      profile:
-        description: '机型（默认 PT1500-H01，务必与手里的设备一致）'
-        required: true
-        default: 'youhua_pt1500_h01_2p5g'
-        type: choice
-        options:
-          - youhua_pt1500_h01_2p5g
-          - youhua_pt1500_h10_2p5g
-          - youhua_pt1570_h10_cu_2p5g
-          - youhua_pt1570_h10_ct_2p5g
-          - youhua_pt1570_r10_4ge
-          - tianyi_tyfza1_2p5g
-          - tianyi_tyfza1_4ge
-          - tianyi_tyfza1_2p5g_asic
-          - tianyi_tyfza1_4ge_asic
-          - tianyi_tyfca1_2p5g
       lan_ip:
-        description: 'LAN 默认地址（首启生成的 /etc/config/network 中的 lan ipaddr）'
+        description: '首启默认 LAN 地址（写入 /etc/config/network 的 lan ipaddr）'
         required: true
         default: '10.1.1.1'
         type: string
@@ -39,8 +23,6 @@ permissions:
   contents: read
 
 env:
-  PROFILE: ${{ inputs.profile }}
-  LAN_IP: ${{ inputs.lan_ip }}
   # ccache：OpenWrt 把缓存写在 $(TOPDIR)/.ccache，不是 ccache 4 默认的 ~/.cache/ccache
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_COMPILERCHECK: content
@@ -53,14 +35,14 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ inputs.profile }}
+    name: Build youhua_pt1500_h01_2p5g
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
       version: ${{ steps.ver.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Resolve version
         id: ver
@@ -106,12 +88,13 @@ jobs:
           "$HOME/.cargo/bin/rustc" -V
           "$HOME/.cargo/bin/rustc" --print target-list | grep -qx aarch64-unknown-linux-musl
 
+      # 新增 Clashoo 源（相对参考流水线唯一的 feeds 改动）
       - name: Add Clashoo feed
         run: |
           if ! grep -q 'openwrt-clashoo' feeds.conf.default; then
             echo 'src-git clashoo https://github.com/kenzok8/openwrt-clashoo.git' >> feeds.conf.default
           fi
-          tail -n 3 feeds.conf.default
+          tail -n 2 feeds.conf.default
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -140,19 +123,24 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Patch ddns-scripts (sync LuCI registered IP after update)
+        run: |
+          git -C feeds/packages apply "$GITHUB_WORKSPACE/patches/ddns-scripts/0001-dynamic_dns_updater-sync-ipfile.patch"
+          grep -n 'sync registered IP' feeds/packages/net/ddns-scripts/files/usr/lib/ddns/dynamic_dns_updater.sh
+
+      # 默认 LAN 地址：改 config_generate 里首启生成 /etc/config/network 的默认值
       - name: Set default LAN IP
         env:
           LAN_IP: ${{ inputs.lan_ip }}
         run: |
           set -e
           CFG=package/base-files/files/bin/config_generate
-          grep -n '192.168.1.1' "$CFG"
+          [ -f "$CFG" ]
+          grep -n 'ipad=\${ipaddr:-"192.168.1.1"}' "$CFG"
           sed -i "s|ipad=\${ipaddr:-\"192.168.1.1\"}|ipad=\${ipaddr:-\"${LAN_IP}\"}|" "$CFG"
-          grep -n "ipad=\${ipaddr:-\"" "$CFG"
-          grep -q "ipad=\${ipaddr:-\"${LAN_IP}\"}" "$CFG" || {
-            echo "::error::config_generate 默认 LAN 地址改写失败"
-            exit 1
-          }
+          grep -q "ipad=\${ipaddr:-\"${LAN_IP}\"}" "$CFG"
+          grep -n 'ipad=' "$CFG"
+          echo "✅ 默认 LAN 地址 -> ${LAN_IP}"
 
       - name: Load repository signing key (optional)
         env:
@@ -175,89 +163,28 @@ jobs:
             "$BUILD_VERSION" "$BUILD_VERSION" >> include/version.mk
           tail -n 4 include/version.mk
 
-      - name: Configure ${{ inputs.profile }}
+      - name: Configure youhua_pt1500_h01_2p5g
         run: |
-          set -e
-          # 1) 仓库基线配置（公共 RTL9617C 套件 + 常用插件）
-          cp configs/rtl9617c.config .config
-          # 2) 叠加 configs/release.config（只补 .config 里还没有的符号）
-          while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            case "$line" in \#*) continue ;; esac
-            sym="${line%%=*}"
-            grep -q "^${sym}=" .config || echo "$line" >> .config
-          done < configs/release.config
-          # 3) 仓库自带的默认值定制（时区 + IPTV 列表自检）
-          chmod +x diy-part2.sh
-          ./diy-part2.sh
-
-          # 4) 收敛成单机型：MULTI_PROFILE=y + 只勾这一台（DEVICE_ 前缀的多选符号）
-          sed -i -E "/^CONFIG_TARGET_rtl9617c[=_]|^# CONFIG_TARGET_rtl9617c[ =_]/d" .config
-          sed -i -E "/^CONFIG_TARGET_DEVICE_|^# CONFIG_TARGET_DEVICE_/d" .config
-          sed -i -E "/^CONFIG_TARGET_ALL_PROFILES|^# CONFIG_TARGET_ALL_PROFILES/d" .config
-          sed -i -E "/^CONFIG_TARGET_MULTI_PROFILE|^# CONFIG_TARGET_MULTI_PROFILE/d" .config
-          sed -i -E "/^CONFIG_TARGET_PER_DEVICE_ROOTFS|^# CONFIG_TARGET_PER_DEVICE_ROOTFS/d" .config
-
-          # 5) 本次要改的插件：去 OpenClash，加 SmartDNS 官方 LuCI + Clashoo
-          sed -i -E "/^(# )?CONFIG_(TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_INITRAMFS|DEVEL|CCACHE|PACKAGE_smartdns|PACKAGE_smartdns-ui|PACKAGE_luci-app-smartdns|PACKAGE_luci-i18n-smartdns-zh-cn|PACKAGE_clashoo|PACKAGE_luci-app-clashoo|PACKAGE_luci-i18n-clashoo-zh-cn|PACKAGE_luci-app-openclash|PACKAGE_yq|PACKAGE_unzip|PACKAGE_coreutils-nohup|PACKAGE_coreutils-timeout|PACKAGE_ucode-mod-fs|PACKAGE_ucode-mod-uci)[ =]/d" .config
-
-          {
-            echo "CONFIG_TARGET_rtl9617c=y"
-            echo "CONFIG_TARGET_rtl9617c_generic=y"
-            echo "CONFIG_TARGET_ALL_PROFILES=n"
-            echo "CONFIG_TARGET_MULTI_PROFILE=y"
-            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
-            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
-            # 清空 per-device 的包覆盖，让 image/Makefile 的 DEVICE_PACKAGES 原样生效
-            echo "CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${PROFILE}=\"\""
-            echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
-            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
-            echo
-            echo "# ---- SmartDNS（官方 LuCI：immortalwrt/luci 的 luci-app-smartdns）----"
-            echo "CONFIG_PACKAGE_smartdns=y"
-            echo "CONFIG_PACKAGE_luci-app-smartdns=y"
-            echo "CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y"
-            # smartdns-ui 是 Rust + Node 的 WebUI，编它要拉一整套 rust 工具链，保持关闭
-            echo "# CONFIG_PACKAGE_smartdns-ui is not set"
-            echo "# CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI is not set"
-            echo
-            echo "# ---- Clashoo（kenzok8/openwrt-clashoo，自带 mihomo 内核）----"
-            echo "CONFIG_PACKAGE_clashoo=y"
-            echo "CONFIG_PACKAGE_luci-app-clashoo=y"
-            echo "CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn=y"
-            echo "CONFIG_PACKAGE_yq=y"
-            echo "CONFIG_PACKAGE_unzip=y"
-            echo "CONFIG_PACKAGE_coreutils-nohup=y"
-            echo "CONFIG_PACKAGE_coreutils-timeout=y"
-            echo "CONFIG_PACKAGE_ucode-mod-fs=y"
-            echo "CONFIG_PACKAGE_ucode-mod-uci=y"
-            echo
-            echo "# ---- 去掉 OpenClash ----"
-            echo "# CONFIG_PACKAGE_luci-app-openclash is not set"
-            echo
-            echo "# ---- ccache（CONFIG_CCACHE 依赖 CONFIG_DEVEL）----"
-            echo "CONFIG_DEVEL=y"
-            echo "CONFIG_CCACHE=y"
-          } >> .config
-
+          ./scripts/kconfig.pl + \
+            configs/pt1500-h01.config \
+            configs/release.config > .config
           make defconfig
 
       # kconfig 对不存在的包/符号是静默丢弃的，这里显式校验关键选择是否真的生效
       - name: Verify configuration
-        env:
-          PROFILE: ${{ inputs.profile }}
         run: |
           set -e
           missing=0
           for sym in \
             CONFIG_TARGET_rtl9617c=y \
             CONFIG_TARGET_rtl9617c_generic=y \
-            CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y \
+            CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g=y \
             CONFIG_TARGET_ROOTFS_SQUASHFS=y \
             CONFIG_TARGET_ROOTFS_INITRAMFS=y \
             CONFIG_PACKAGE_luci=y \
             CONFIG_PACKAGE_luci-theme-argon=y \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn=y \
+            CONFIG_PACKAGE_default-settings-chn=y \
             CONFIG_PACKAGE_smartdns=y \
             CONFIG_PACKAGE_luci-app-smartdns=y \
             CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y \
@@ -265,19 +192,39 @@ jobs:
             CONFIG_PACKAGE_luci-app-clashoo=y \
             CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn=y \
             CONFIG_PACKAGE_yq=y \
-            CONFIG_PACKAGE_kmod-nft-tproxy=y \
-            CONFIG_PACKAGE_kmod-tun=y \
-            CONFIG_PACKAGE_kmod-dummy=y \
-            CONFIG_PACKAGE_kmod-inet-diag=y \
-            CONFIG_PACKAGE_kmod-nft-socket=y \
-            CONFIG_PACKAGE_rtl9617c-pon-control=y \
+            CONFIG_PACKAGE_unzip=y \
+            CONFIG_PACKAGE_ca-bundle=y \
+            CONFIG_PACKAGE_curl=y \
+            CONFIG_PACKAGE_ip-full=y \
+            CONFIG_PACKAGE_coreutils-nohup=y \
+            CONFIG_PACKAGE_coreutils-timeout=y \
+            CONFIG_PACKAGE_ucode-mod-fs=y \
+            CONFIG_PACKAGE_ucode-mod-uci=y \
+            CONFIG_PACKAGE_luci-proto-wireguard=y \
+            CONFIG_PACKAGE_wireguard-tools=y \
+            CONFIG_PACKAGE_luci-app-ddns=y \
+            CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y \
+            CONFIG_PACKAGE_ddns-scripts=y \
+            CONFIG_PACKAGE_ddns-scripts-services=y \
+            CONFIG_PACKAGE_ddns-scripts-cloudflare=y \
+            CONFIG_DEVEL=y \
+            CONFIG_CCACHE=y \
+            CONFIG_PACKAGE_luci-app-upnp=y \
             CONFIG_PACKAGE_luci-app-rtl9617c-pon=y \
             CONFIG_PACKAGE_luci-app-rtl9617c-pe=y \
             CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2=y \
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2=y \
+            CONFIG_PACKAGE_luci-app-rtl9617c-multiwan=y \
+            CONFIG_PACKAGE_luci-app-rtl9617c-status-temp=y \
+            CONFIG_PACKAGE_kmod-wireguard=y \
+            CONFIG_PACKAGE_kmod-nft-offload=y \
+            CONFIG_PACKAGE_kmod-nft-tproxy=y \
+            CONFIG_PACKAGE_kmod-tun=y \
+            CONFIG_PACKAGE_kmod-inet-diag=y \
+            CONFIG_PACKAGE_kmod-nft-socket=y \
+            CONFIG_PACKAGE_kmod-dummy=y \
             CONFIG_PACKAGE_kmod-tcp-bbr=y \
-            CONFIG_PACKAGE_kmod-sched-cake=y \
-            CONFIG_DEVEL=y \
-            CONFIG_CCACHE=y
+            CONFIG_PACKAGE_kmod-sched-cake=y
           do
             if ! grep -qx "$sym" .config; then
               echo "::error::missing config symbol: $sym"
@@ -289,7 +236,10 @@ jobs:
             CONFIG_PACKAGE_smartdns-ui \
             CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI \
             CONFIG_PACKAGE_adguardhome \
-            CONFIG_PACKAGE_luci-app-adguardhome
+            CONFIG_PACKAGE_luci-app-adguardhome \
+            CONFIG_PACKAGE_luci-app-adguardhome-lite \
+            CONFIG_PACKAGE_ddns-go \
+            CONFIG_PACKAGE_luci-app-ddns-go
           do
             if grep -qx "$sym=y" .config; then
               echo "::error::conflicting package enabled: $sym"
@@ -302,7 +252,7 @@ jobs:
       - name: Download sources
         run: make download -j"$(nproc)" || make download -j1 V=s
 
-      - name: Build ${{ inputs.profile }}
+      - name: Build youhua_pt1500_h01_2p5g
         run: make -j"$(nproc)" || make -j1 V=s
 
       - name: ccache stats (build finished)
@@ -318,20 +268,28 @@ jobs:
           echo "Manifest: $manifest"
           for pkg in smartdns luci-app-smartdns luci-i18n-smartdns-zh-cn \
                      clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn yq \
-                     rtl9617c-pon-control luci-app-rtl9617c-pon \
-                     luci-app-rtl9617c-pe luci-app-rtl9617c-qos-v2; do
+                     luci-app-ddns ddns-scripts ddns-scripts-services \
+                     ddns-scripts-cloudflare luci-i18n-ddns-zh-cn \
+                     luci-app-upnp luci-proto-wireguard wireguard-tools \
+                     luci-app-rtl9617c-pon luci-app-rtl9617c-pe \
+                     luci-app-rtl9617c-qos-v2 luci-app-rtl9617c-iptv-v2 \
+                     luci-app-rtl9617c-multiwan luci-app-rtl9617c-status-temp; do
             if ! grep -q "^$pkg " "$manifest"; then
               echo "::error::package missing from firmware manifest: $pkg"
               exit 1
             fi
           done
-          if grep -q "^luci-app-openclash " "$manifest"; then
-            echo "::error::OpenClash still in firmware manifest"
-            exit 1
-          fi
+          for pkg in luci-app-openclash smartdns-ui luci-app-smartdns_INCLUDE_WebUI \
+                     adguardhome luci-app-adguardhome luci-app-adguardhome-lite \
+                     ddns-go luci-app-ddns-go; do
+            if grep -q "^$pkg " "$manifest"; then
+              echo "::error::removed package still in firmware manifest: $pkg"
+              exit 1
+            fi
+          done
           echo "Firmware manifest verified"
 
-      - name: Pack ${{ inputs.profile }}
+      - name: Pack youhua_pt1500_h01_2p5g
         run: |
           set -euo pipefail
           mkdir -p release
@@ -347,10 +305,10 @@ jobs:
           done
           ls -l release
 
-      - name: Upload ${{ inputs.profile }}
+      - name: Upload youhua_pt1500_h01_2p5g
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.profile }}-${{ steps.ver.outputs.version }}
+          name: youhua_pt1500_h01_2p5g-${{ steps.ver.outputs.version }}
           path: release/*.itb
           if-no-files-found: error
           retention-days: 7
@@ -366,7 +324,7 @@ jobs:
       - name: Download firmware images
         uses: actions/download-artifact@v4
         with:
-          pattern: ${{ inputs.profile }}-*
+          pattern: youhua_pt1500_h01_2p5g-*
           path: release
           merge-multiple: true
 
@@ -392,7 +350,7 @@ jobs:
               release/sha256sums
               --repo "$GITHUB_REPOSITORY"
               --target "$GITHUB_SHA"
-              --title "ImmortalWrt RTL9617C ${{ inputs.profile }} $RELEASE_TAG"
+              --title "ImmortalWrt RTL9617C PT1500-H01 $RELEASE_TAG"
               --generate-notes
             )
             if [ "$PRERELEASE" = "true" ]; then
