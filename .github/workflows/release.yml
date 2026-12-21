@@ -1,0 +1,402 @@
+name: Release ImmortalWrt RTL9617C (Clashoo + SmartDNS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '机型（默认 PT1500-H01，务必与手里的设备一致）'
+        required: true
+        default: 'youhua_pt1500_h01_2p5g'
+        type: choice
+        options:
+          - youhua_pt1500_h01_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1570_h10_cu_2p5g
+          - youhua_pt1570_h10_ct_2p5g
+          - youhua_pt1570_r10_4ge
+          - tianyi_tyfza1_2p5g
+          - tianyi_tyfza1_4ge
+          - tianyi_tyfza1_2p5g_asic
+          - tianyi_tyfza1_4ge_asic
+          - tianyi_tyfca1_2p5g
+      lan_ip:
+        description: 'LAN 默认地址（首启生成的 /etc/config/network 中的 lan ipaddr）'
+        required: true
+        default: '10.1.1.1'
+        type: string
+      tag:
+        description: 'Release tag / 固件版本号（留空则自动用构建当天日期 YYYYMMDD；该值同时作为固件版本与 release tag）'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: Mark as prerelease
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  PROFILE: ${{ inputs.profile }}
+  LAN_IP: ${{ inputs.lan_ip }}
+  # ccache：OpenWrt 把缓存写在 $(TOPDIR)/.ccache，不是 ccache 4 默认的 ~/.cache/ccache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
+  CCACHE_MAXSIZE: 2G
+
+concurrency:
+  group: release-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          V="$INPUT_TAG"
+          if [ -z "$V" ]; then
+            V="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Build version: $V"
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      # rtl9617c-pon-control 的 Rust 静态库（crate-type = staticlib）需要
+      # aarch64-unknown-linux-musl 的 rust-std；静态库本身不链接，无需 musl 交叉链接器。
+      - name: Install Rust toolchain (aarch64-unknown-linux-musl)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable \
+            --target aarch64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" -V
+          "$HOME/.cargo/bin/rustc" --print target-list | grep -qx aarch64-unknown-linux-musl
+
+      - name: Add Clashoo feed
+        run: |
+          if ! grep -q 'openwrt-clashoo' feeds.conf.default; then
+            echo 'src-git clashoo https://github.com/kenzok8/openwrt-clashoo.git' >> feeds.conf.default
+          fi
+          tail -n 3 feeds.conf.default
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: rtl9617c-dl-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            rtl9617c-dl-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: rtl9617c-ccache-${{ hashFiles('configs/*.config', 'feeds.conf.default') }}-${{ github.run_id }}
+          restore-keys: |
+            rtl9617c-ccache-${{ hashFiles('configs/*.config', 'feeds.conf.default') }}-
+            rtl9617c-ccache-
+
+      - name: ccache stats (restored)
+        run: |
+          echo "===== ccache 统计（缓存恢复后）====="
+          ccache -s || true
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Set default LAN IP
+        env:
+          LAN_IP: ${{ inputs.lan_ip }}
+        run: |
+          set -e
+          CFG=package/base-files/files/bin/config_generate
+          grep -n '192.168.1.1' "$CFG"
+          sed -i "s|ipad=\${ipaddr:-\"192.168.1.1\"}|ipad=\${ipaddr:-\"${LAN_IP}\"}|" "$CFG"
+          grep -n "ipad=\${ipaddr:-\"" "$CFG"
+          grep -q "ipad=\${ipaddr:-\"${LAN_IP}\"}" "$CFG" || {
+            echo "::error::config_generate 默认 LAN 地址改写失败"
+            exit 1
+          }
+
+      - name: Load repository signing key (optional)
+        env:
+          APK_PRIVATE_KEY: ${{ secrets.RTL9617C_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          else
+            echo "No RTL9617C_APK_PRIVATE_KEY secret set, building with auto-generated keys"
+          fi
+
+      - name: Set firmware version
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # 追加在 include/version.mk 末尾，覆盖前面的默认 SNAPSHOT 赋值
+          printf '\n# CI: 固件版本号取自 release tag / 构建日期\nVERSION_NUMBER:=%s\nVERSION_CODE:=%s\n' \
+            "$BUILD_VERSION" "$BUILD_VERSION" >> include/version.mk
+          tail -n 4 include/version.mk
+
+      - name: Configure ${{ inputs.profile }}
+        run: |
+          set -e
+          # 1) 仓库基线配置（公共 RTL9617C 套件 + 常用插件）
+          cp configs/rtl9617c.config .config
+          # 2) 叠加 configs/release.config（只补 .config 里还没有的符号）
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in \#*) continue ;; esac
+            sym="${line%%=*}"
+            grep -q "^${sym}=" .config || echo "$line" >> .config
+          done < configs/release.config
+          # 3) 仓库自带的默认值定制（时区 + IPTV 列表自检）
+          chmod +x diy-part2.sh
+          ./diy-part2.sh
+
+          # 4) 收敛成单机型：MULTI_PROFILE=y + 只勾这一台（DEVICE_ 前缀的多选符号）
+          sed -i -E "/^CONFIG_TARGET_rtl9617c[=_]|^# CONFIG_TARGET_rtl9617c[ =_]/d" .config
+          sed -i -E "/^CONFIG_TARGET_DEVICE_|^# CONFIG_TARGET_DEVICE_/d" .config
+          sed -i -E "/^CONFIG_TARGET_ALL_PROFILES|^# CONFIG_TARGET_ALL_PROFILES/d" .config
+          sed -i -E "/^CONFIG_TARGET_MULTI_PROFILE|^# CONFIG_TARGET_MULTI_PROFILE/d" .config
+          sed -i -E "/^CONFIG_TARGET_PER_DEVICE_ROOTFS|^# CONFIG_TARGET_PER_DEVICE_ROOTFS/d" .config
+
+          # 5) 本次要改的插件：去 OpenClash，加 SmartDNS 官方 LuCI + Clashoo
+          sed -i -E "/^(# )?CONFIG_(TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_INITRAMFS|DEVEL|CCACHE|PACKAGE_smartdns|PACKAGE_smartdns-ui|PACKAGE_luci-app-smartdns|PACKAGE_luci-i18n-smartdns-zh-cn|PACKAGE_clashoo|PACKAGE_luci-app-clashoo|PACKAGE_luci-i18n-clashoo-zh-cn|PACKAGE_luci-app-openclash|PACKAGE_yq|PACKAGE_unzip|PACKAGE_coreutils-nohup|PACKAGE_coreutils-timeout|PACKAGE_ucode-mod-fs|PACKAGE_ucode-mod-uci)[ =]/d" .config
+
+          {
+            echo "CONFIG_TARGET_rtl9617c=y"
+            echo "CONFIG_TARGET_rtl9617c_generic=y"
+            echo "CONFIG_TARGET_ALL_PROFILES=n"
+            echo "CONFIG_TARGET_MULTI_PROFILE=y"
+            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
+            # 清空 per-device 的包覆盖，让 image/Makefile 的 DEVICE_PACKAGES 原样生效
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${PROFILE}=\"\""
+            echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo
+            echo "# ---- SmartDNS（官方 LuCI：immortalwrt/luci 的 luci-app-smartdns）----"
+            echo "CONFIG_PACKAGE_smartdns=y"
+            echo "CONFIG_PACKAGE_luci-app-smartdns=y"
+            echo "CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y"
+            # smartdns-ui 是 Rust + Node 的 WebUI，编它要拉一整套 rust 工具链，保持关闭
+            echo "# CONFIG_PACKAGE_smartdns-ui is not set"
+            echo "# CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI is not set"
+            echo
+            echo "# ---- Clashoo（kenzok8/openwrt-clashoo，自带 mihomo 内核）----"
+            echo "CONFIG_PACKAGE_clashoo=y"
+            echo "CONFIG_PACKAGE_luci-app-clashoo=y"
+            echo "CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn=y"
+            echo "CONFIG_PACKAGE_yq=y"
+            echo "CONFIG_PACKAGE_unzip=y"
+            echo "CONFIG_PACKAGE_coreutils-nohup=y"
+            echo "CONFIG_PACKAGE_coreutils-timeout=y"
+            echo "CONFIG_PACKAGE_ucode-mod-fs=y"
+            echo "CONFIG_PACKAGE_ucode-mod-uci=y"
+            echo
+            echo "# ---- 去掉 OpenClash ----"
+            echo "# CONFIG_PACKAGE_luci-app-openclash is not set"
+            echo
+            echo "# ---- ccache（CONFIG_CCACHE 依赖 CONFIG_DEVEL）----"
+            echo "CONFIG_DEVEL=y"
+            echo "CONFIG_CCACHE=y"
+          } >> .config
+
+          make defconfig
+
+      # kconfig 对不存在的包/符号是静默丢弃的，这里显式校验关键选择是否真的生效
+      - name: Verify configuration
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -e
+          missing=0
+          for sym in \
+            CONFIG_TARGET_rtl9617c=y \
+            CONFIG_TARGET_rtl9617c_generic=y \
+            CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y \
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y \
+            CONFIG_TARGET_ROOTFS_INITRAMFS=y \
+            CONFIG_PACKAGE_luci=y \
+            CONFIG_PACKAGE_luci-theme-argon=y \
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn=y \
+            CONFIG_PACKAGE_smartdns=y \
+            CONFIG_PACKAGE_luci-app-smartdns=y \
+            CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y \
+            CONFIG_PACKAGE_clashoo=y \
+            CONFIG_PACKAGE_luci-app-clashoo=y \
+            CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn=y \
+            CONFIG_PACKAGE_yq=y \
+            CONFIG_PACKAGE_kmod-nft-tproxy=y \
+            CONFIG_PACKAGE_kmod-tun=y \
+            CONFIG_PACKAGE_kmod-dummy=y \
+            CONFIG_PACKAGE_kmod-inet-diag=y \
+            CONFIG_PACKAGE_kmod-nft-socket=y \
+            CONFIG_PACKAGE_rtl9617c-pon-control=y \
+            CONFIG_PACKAGE_luci-app-rtl9617c-pon=y \
+            CONFIG_PACKAGE_luci-app-rtl9617c-pe=y \
+            CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2=y \
+            CONFIG_PACKAGE_kmod-tcp-bbr=y \
+            CONFIG_PACKAGE_kmod-sched-cake=y \
+            CONFIG_DEVEL=y \
+            CONFIG_CCACHE=y
+          do
+            if ! grep -qx "$sym" .config; then
+              echo "::error::missing config symbol: $sym"
+              missing=1
+            fi
+          done
+          for sym in \
+            CONFIG_PACKAGE_luci-app-openclash \
+            CONFIG_PACKAGE_smartdns-ui \
+            CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI \
+            CONFIG_PACKAGE_adguardhome \
+            CONFIG_PACKAGE_luci-app-adguardhome
+          do
+            if grep -qx "$sym=y" .config; then
+              echo "::error::conflicting package enabled: $sym"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          echo "All key symbols verified in .config"
+
+      - name: Download sources
+        run: make download -j"$(nproc)" || make download -j1 V=s
+
+      - name: Build ${{ inputs.profile }}
+        run: make -j"$(nproc)" || make -j1 V=s
+
+      - name: ccache stats (build finished)
+        if: always()
+        run: |
+          echo "===== ccache 统计（构建结束）====="
+          ccache -s || true
+
+      - name: Verify manifest
+        run: |
+          set -e
+          manifest=$(ls -1 bin/targets/rtl9617c/generic/*.manifest | head -n 1)
+          echo "Manifest: $manifest"
+          for pkg in smartdns luci-app-smartdns luci-i18n-smartdns-zh-cn \
+                     clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn yq \
+                     rtl9617c-pon-control luci-app-rtl9617c-pon \
+                     luci-app-rtl9617c-pe luci-app-rtl9617c-qos-v2; do
+            if ! grep -q "^$pkg " "$manifest"; then
+              echo "::error::package missing from firmware manifest: $pkg"
+              exit 1
+            fi
+          done
+          if grep -q "^luci-app-openclash " "$manifest"; then
+            echo "::error::OpenClash still in firmware manifest"
+            exit 1
+          fi
+          echo "Firmware manifest verified"
+
+      - name: Pack ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          outdir="bin/targets/rtl9617c/generic"
+          for pattern in "*-squashfs-sysupgrade.itb" "*-initramfs-recovery.itb"; do
+            src=$(ls -1 "$outdir"/$pattern 2>/dev/null | head -n 1 || true)
+            if [ -z "$src" ]; then
+              echo "::error::image not found: $outdir/$pattern"
+              ls -l "$outdir"
+              exit 1
+            fi
+            cp -v "$src" "release/$(basename "$src")"
+          done
+          ls -l release
+
+      - name: Upload ${{ inputs.profile }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.profile }}-${{ steps.ver.outputs.version }}
+          path: release/*.itb
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware images
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.profile }}-*
+          path: release
+          merge-multiple: true
+
+      - name: Create checksums
+        working-directory: release
+        run: |
+          ls -l
+          sha256sum *.itb > sha256sums
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/*.itb release/sha256sums \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            args=(
+              "$RELEASE_TAG"
+              release/*.itb
+              release/sha256sums
+              --repo "$GITHUB_REPOSITORY"
+              --target "$GITHUB_SHA"
+              --title "ImmortalWrt RTL9617C ${{ inputs.profile }} $RELEASE_TAG"
+              --generate-notes
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi
