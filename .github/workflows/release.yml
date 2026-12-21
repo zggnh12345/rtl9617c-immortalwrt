@@ -133,7 +133,9 @@ jobs:
         run: |
           git -C feeds/clashoo apply "$GITHUB_WORKSPACE/patches/clashoo/0001-sing-box-only-kernel.patch"
           grep -q 'sing-box-only kernel' feeds/clashoo/clashoo/Makefile
-          grep -n 'define Build/Compile\|define Build/Configure' feeds/clashoo/clashoo/Makefile
+          grep -n 'define Build/Compile\|define Build/Configure\|define Build/InstallDev' feeds/clashoo/clashoo/Makefile
+          # 确认内核相关的 Go 构建/安装调用已全部移除
+          ! grep -q 'GoPackage/Package/Install/Bin' feeds/clashoo/clashoo/Makefile
 
       # 默认 LAN 地址：改 config_generate 里首启生成 /etc/config/network 的默认值
       - name: Set default LAN IP
