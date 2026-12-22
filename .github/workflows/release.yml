@@ -88,11 +88,11 @@ jobs:
           "$HOME/.cargo/bin/rustc" -V
           "$HOME/.cargo/bin/rustc" --print target-list | grep -qx aarch64-unknown-linux-musl
 
-      # 新增 Clashoo 源（相对参考流水线唯一的 feeds 改动）
-      - name: Add Clashoo feed
+      # 新增 Momo 源（相对参考流水线唯一的 feeds 改动；HomeProxy 在 immortalwrt/luci 内）
+      - name: Add Momo feed
         run: |
-          if ! grep -q 'openwrt-clashoo' feeds.conf.default; then
-            echo 'src-git clashoo https://github.com/kenzok8/openwrt-clashoo.git^e2ac865cd687357d64c323ed788e1ffa129b015f' >> feeds.conf.default
+          if ! grep -q 'OpenWrt-momo' feeds.conf.default; then
+            echo 'src-git momo https://github.com/nikkinikki-org/OpenWrt-momo.git^201584dde933e9b1b094bca313719466cd1a3910' >> feeds.conf.default
           fi
           tail -n 2 feeds.conf.default
 
@@ -127,15 +127,6 @@ jobs:
         run: |
           git -C feeds/packages apply "$GITHUB_WORKSPACE/patches/ddns-scripts/0001-dynamic_dns_updater-sync-ipfile.patch"
           grep -n 'sync registered IP' feeds/packages/net/ddns-scripts/files/usr/lib/ddns/dynamic_dns_updater.sh
-
-      # Clashoo 只保留运行时 + LuCI，不编译、不安装 mihomo 内核；内核用 feeds 的 sing-box
-      - name: Patch clashoo (sing-box-only kernel, drop mihomo)
-        run: |
-          git -C feeds/clashoo apply "$GITHUB_WORKSPACE/patches/clashoo/0001-sing-box-only-kernel.patch"
-          grep -q 'sing-box-only kernel' feeds/clashoo/clashoo/Makefile
-          grep -n 'define Build/Compile\|define Build/Configure\|define Build/InstallDev' feeds/clashoo/clashoo/Makefile
-          # 确认内核相关的 Go 构建/安装调用已全部移除
-          ! grep -q 'GoPackage/Package/Install/Bin' feeds/clashoo/clashoo/Makefile
 
       # 默认 LAN 地址：改 config_generate 里首启生成 /etc/config/network 的默认值
       - name: Set default LAN IP
@@ -201,20 +192,16 @@ jobs:
             CONFIG_PACKAGE_smartdns=y \
             CONFIG_PACKAGE_luci-app-smartdns=y \
             CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y \
-            CONFIG_PACKAGE_clashoo=y \
-            CONFIG_PACKAGE_luci-app-clashoo=y \
-            CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn=y \
             CONFIG_PACKAGE_sing-box=y \
             CONFIG_PACKAGE_kmod-netlink-diag=y \
-            CONFIG_PACKAGE_yq=y \
-            CONFIG_PACKAGE_unzip=y \
+            CONFIG_PACKAGE_luci-app-homeproxy=y \
+            CONFIG_PACKAGE_ucode-mod-digest=y \
+            CONFIG_PACKAGE_momo=y \
+            CONFIG_PACKAGE_luci-app-momo=y \
+            CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y \
             CONFIG_PACKAGE_ca-bundle=y \
             CONFIG_PACKAGE_curl=y \
             CONFIG_PACKAGE_ip-full=y \
-            CONFIG_PACKAGE_coreutils-nohup=y \
-            CONFIG_PACKAGE_coreutils-timeout=y \
-            CONFIG_PACKAGE_ucode-mod-fs=y \
-            CONFIG_PACKAGE_ucode-mod-uci=y \
             CONFIG_PACKAGE_luci-proto-wireguard=y \
             CONFIG_PACKAGE_wireguard-tools=y \
             CONFIG_PACKAGE_luci-app-ddns=y \
@@ -248,6 +235,9 @@ jobs:
           done
           for sym in \
             CONFIG_PACKAGE_luci-app-openclash \
+            CONFIG_PACKAGE_clashoo \
+            CONFIG_PACKAGE_luci-app-clashoo \
+            CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn \
             CONFIG_PACKAGE_smartdns-ui \
             CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI \
             CONFIG_PACKAGE_adguardhome \
@@ -284,7 +274,7 @@ jobs:
           manifest=$(ls -1 bin/targets/rtl9617c/generic/*.manifest | head -n 1)
           echo "Manifest: $manifest"
           for pkg in smartdns luci-app-smartdns luci-i18n-smartdns-zh-cn \
-                     clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn sing-box yq \
+                     sing-box luci-app-homeproxy momo luci-app-momo luci-i18n-momo-zh-cn \
                      luci-app-ddns ddns-scripts ddns-scripts-services \
                      ddns-scripts-cloudflare luci-i18n-ddns-zh-cn \
                      luci-app-upnp luci-proto-wireguard wireguard-tools \
@@ -296,7 +286,8 @@ jobs:
               exit 1
             fi
           done
-          for pkg in luci-app-openclash smartdns-ui luci-app-smartdns_INCLUDE_WebUI \
+          for pkg in luci-app-openclash clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn \
+                     smartdns-ui luci-app-smartdns_INCLUDE_WebUI \
                      adguardhome luci-app-adguardhome luci-app-adguardhome-lite \
                      ddns-go luci-app-ddns-go sing-box-tiny; do
             if grep -q "^$pkg " "$manifest"; then
@@ -305,7 +296,7 @@ jobs:
             fi
           done
           # 内核核对：25.12 起打包格式是 .apk（无 ipk/ar 可查），直接查设备 rootfs：
-          # sing-box 二进制必须在；mihomo/clash 内核不得存在；Clashoo 运行时与默认内核脚本在位
+          # sing-box 二进制必须在；mihomo/Clashoo 不得存在；HomeProxy/Momo 配置与运行时在位
           binpath=$(find build_dir -maxdepth 8 -path '*/usr/bin/sing-box' -type f | head -n 1)
           if [ -z "$binpath" ]; then
             echo "::error::/usr/bin/sing-box not found in any built rootfs under build_dir"
@@ -315,18 +306,18 @@ jobs:
           rootfs=${binpath%/usr/bin/sing-box}
           echo "rootfs: $rootfs"
           [ -x "$binpath" ] || { echo "::error::$binpath is not executable"; exit 1; }
-          bad=$(find "$rootfs" \( -name 'mihomo' -o -name 'mihomo-stable' -o -name 'mihomo-alpha' -o -name 'clash-meta' \) -print)
+          bad=$(find "$rootfs" \( -name 'mihomo' -o -name 'mihomo-stable' -o -name 'mihomo-alpha' -o -name 'clash-meta' -o -name '*clashoo*' -o -path '*/clashoo/*' \) -print)
           if [ -n "$bad" ]; then
-            echo "::error::mihomo/clash kernel present in firmware rootfs: $bad"
+            echo "::error::mihomo/clash/Clashoo files present in firmware rootfs: $bad"
             exit 1
           fi
-          for f in etc/uci-defaults/99-clashoo-singbox etc/config/clashoo usr/share/clashoo/update/core_download.sh; do
+          for f in etc/config/momo etc/init.d/momo etc/uci-defaults/99_init_momo etc/config/homeproxy etc/init.d/homeproxy; do
             if [ ! -f "$rootfs/$f" ]; then
               echo "::error::missing in firmware rootfs: /$f"
               exit 1
             fi
           done
-          echo "Rootfs verified: sing-box kernel present, no mihomo/clash binary, Clashoo runtime + sing-box defaults in place"
+          echo "Rootfs verified: sing-box kernel present, no mihomo/Clashoo, HomeProxy + Momo in place"
 
       - name: Pack youhua_pt1500_h01_2p5g
         run: |
