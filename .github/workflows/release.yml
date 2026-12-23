@@ -194,8 +194,6 @@ jobs:
             CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y \
             CONFIG_PACKAGE_sing-box=y \
             CONFIG_PACKAGE_kmod-netlink-diag=y \
-            CONFIG_PACKAGE_luci-app-homeproxy=y \
-            CONFIG_PACKAGE_ucode-mod-digest=y \
             CONFIG_PACKAGE_momo=y \
             CONFIG_PACKAGE_luci-app-momo=y \
             CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y \
@@ -235,6 +233,7 @@ jobs:
           done
           for sym in \
             CONFIG_PACKAGE_luci-app-openclash \
+            CONFIG_PACKAGE_luci-app-homeproxy \
             CONFIG_PACKAGE_clashoo \
             CONFIG_PACKAGE_luci-app-clashoo \
             CONFIG_PACKAGE_luci-i18n-clashoo-zh-cn \
@@ -274,7 +273,7 @@ jobs:
           manifest=$(ls -1 bin/targets/rtl9617c/generic/*.manifest | head -n 1)
           echo "Manifest: $manifest"
           for pkg in smartdns luci-app-smartdns luci-i18n-smartdns-zh-cn \
-                     sing-box luci-app-homeproxy momo luci-app-momo luci-i18n-momo-zh-cn \
+                     sing-box momo luci-app-momo luci-i18n-momo-zh-cn \
                      luci-app-ddns ddns-scripts ddns-scripts-services \
                      ddns-scripts-cloudflare luci-i18n-ddns-zh-cn \
                      luci-app-upnp luci-proto-wireguard wireguard-tools \
@@ -286,7 +285,7 @@ jobs:
               exit 1
             fi
           done
-          for pkg in luci-app-openclash clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn \
+          for pkg in luci-app-openclash luci-app-homeproxy clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn \
                      smartdns-ui luci-app-smartdns_INCLUDE_WebUI \
                      adguardhome luci-app-adguardhome luci-app-adguardhome-lite \
                      ddns-go luci-app-ddns-go sing-box-tiny; do
@@ -296,7 +295,7 @@ jobs:
             fi
           done
           # 内核核对：25.12 起打包格式是 .apk（无 ipk/ar 可查），直接查设备 rootfs：
-          # sing-box 二进制必须在；mihomo/Clashoo 不得存在；HomeProxy/Momo 配置与运行时在位
+          # sing-box 二进制必须在；mihomo/Clashoo/HomeProxy 不得存在；Momo 配置与运行时在位
           binpath=$(find build_dir -maxdepth 8 -path '*/usr/bin/sing-box' -type f | head -n 1)
           if [ -z "$binpath" ]; then
             echo "::error::/usr/bin/sing-box not found in any built rootfs under build_dir"
@@ -306,18 +305,18 @@ jobs:
           rootfs=${binpath%/usr/bin/sing-box}
           echo "rootfs: $rootfs"
           [ -x "$binpath" ] || { echo "::error::$binpath is not executable"; exit 1; }
-          bad=$(find "$rootfs" \( -name 'mihomo' -o -name 'mihomo-stable' -o -name 'mihomo-alpha' -o -name 'clash-meta' -o -name '*clashoo*' -o -path '*/clashoo/*' \) -print)
+          bad=$(find "$rootfs" \( -name 'mihomo' -o -name 'mihomo-stable' -o -name 'mihomo-alpha' -o -name 'clash-meta' -o -name '*clashoo*' -o -path '*/clashoo/*' -o -name '*homeproxy*' -o -path '*/homeproxy/*' \) -print)
           if [ -n "$bad" ]; then
-            echo "::error::mihomo/clash/Clashoo files present in firmware rootfs: $bad"
+            echo "::error::mihomo/clash/Clashoo/HomeProxy files present in firmware rootfs: $bad"
             exit 1
           fi
-          for f in etc/config/momo etc/init.d/momo etc/uci-defaults/99_init_momo etc/config/homeproxy etc/init.d/homeproxy; do
+          for f in etc/config/momo etc/init.d/momo etc/uci-defaults/99_init_momo; do
             if [ ! -f "$rootfs/$f" ]; then
               echo "::error::missing in firmware rootfs: /$f"
               exit 1
             fi
           done
-          echo "Rootfs verified: sing-box kernel present, no mihomo/Clashoo, HomeProxy + Momo in place"
+          echo "Rootfs verified: sing-box kernel present, no mihomo/Clashoo/HomeProxy, Momo in place"
 
       - name: Pack youhua_pt1500_h01_2p5g
         run: |
