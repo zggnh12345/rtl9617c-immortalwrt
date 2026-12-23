@@ -1,0 +1,6 @@
+{
+    "admin/services/momo": { "order": 10 },
+    "admin/services/smartdns": { "order": 20 },
+    "admin/services/ddns": { "order": 30 },
+    "admin/services/upnp": { "order": 99 }
+}

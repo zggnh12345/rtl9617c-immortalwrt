@@ -310,7 +310,7 @@ jobs:
             echo "::error::mihomo/clash/Clashoo/HomeProxy files present in firmware rootfs: $bad"
             exit 1
           fi
-          for f in etc/config/momo etc/init.d/momo etc/uci-defaults/99_init_momo; do
+          for f in etc/config/momo etc/init.d/momo etc/uci-defaults/99_init_momo usr/share/luci/menu.d/zz-menu-order.json; do
             if [ ! -f "$rootfs/$f" ]; then
               echo "::error::missing in firmware rootfs: /$f"
               exit 1
